@@ -3,7 +3,7 @@ from PIL import Image, ImageDraw, ImageFont
 from mediapipe.tasks.python import vision
 import pygame
 
-WIN_NAME = "Peak!"
+WIN_NAME = "Cam2"
 cv2.namedWindow(WIN_NAME, cv2.WINDOW_AUTOSIZE)
 cv2.moveWindow(WIN_NAME, 80, 60)
 
