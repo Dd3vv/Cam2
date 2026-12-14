@@ -1,572 +1,614 @@
-import os, time, math, random, cv2, numpy as np, mediapipe as mp
-from PIL import Image, ImageDraw, ImageFont
-from mediapipe.tasks.python import vision
-import pygame
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>CAM2 // PEAK HOLISTIC FX</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #04060b;
+      color: #00f0ff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      padding: 0.8rem;
+    }
+    header {
+      width: 100%;
+      max-width: 820px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 0.6rem;
+    }
+    header span { font-weight: 800; font-size: 1rem; letter-spacing: 1.5px; }
+    a.back {
+      color: #00f0ff;
+      text-decoration: none;
+      border: 1px solid #00f0ff;
+      padding: 0.4rem 0.75rem;
+      font-size: 0.78rem;
+    }
+    .viewport {
+      position: relative;
+      width: 100%;
+      max-width: 820px;
+      aspect-ratio: 4 / 3;
+      background: #0a101c;
+      border: 1px solid rgba(0, 240, 255, 0.45);
+      overflow: hidden;
+    }
+    video, canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 0.55rem;
+      margin-top: 0.75rem;
+      width: 100%;
+      max-width: 820px;
+    }
+    button {
+      min-height: 44px;
+      background: #00f0ff;
+      color: #04060b;
+      border: none;
+      font-family: inherit;
+      font-weight: 700;
+      font-size: 0.8rem;
+      cursor: pointer;
+      text-transform: uppercase;
+    }
+    button.secondary { background: transparent; color: #00f0ff; border: 1px solid #00f0ff; }
+    #status { margin-top: 0.6rem; font-size: 0.82rem; color: #00ff9d; text-align: center; font-weight: bold; }
+  </style>
+</head>
+<body>
+  <header>
+    <span>CAM2 // PEAK HOLISTIC FX</span>
+    <a href="/" class="back">← VAULT</a>
+  </header>
+  <div class="viewport">
+    <video id="webcam" autoplay playsinline muted></video>
+    <canvas id="fxCanvas"></canvas>
+  </div>
+  <div class="controls">
+    <button id="startBtn">▶ Start Camera</button>
+    <button id="flipBtn" class="secondary">↻ Flip Cam</button>
+    <button id="hudBtn" class="secondary">Toggle HUD</button>
+  </div>
+  <div id="status">Loading Holistic Landmarker (Face + Pose + Dual Hands)...</div>
 
-WIN_NAME = "Cam2"
-cv2.namedWindow(WIN_NAME, cv2.WINDOW_AUTOSIZE)
-cv2.moveWindow(WIN_NAME, 80, 60)
+  <script type="module">
+    const CDN_BASE = "https:/" + "/cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+    const HOST = "storage." + "googleapis" + ".com";
+    const HOLISTIC_MODEL = "https://" + HOST + "/mediapipe-models/holistic_landmarker/holistic_landmarker/float16/1/holistic_landmarker.task";
+    const RAW_GH = "https:/" + "/https://githubusercontent.com";
 
-pygame.mixer.init()
-FILES = {
-    "blackflash": "black-flash-gojo-satoru-jk.mp3",
-    "purple": "hollow-purple.mp3",
-    "cinema": "absolute-cinema-meme.mp3",
-    "diavolo": "diavolo-loop.mp3",
-}
-SFX = {}
-SEARCH_DIRS = [
-    ".",
-    os.path.dirname(os.path.abspath(__file__)),
-    os.path.join(os.path.expanduser("~"), "Downloads"),
-]
-for key, fname in FILES.items():
-    stem = os.path.splitext(fname)[0]
-    found = False
-    for folder in SEARCH_DIRS:
-        if not os.path.isdir(folder):
-            continue
-        for f_name in os.listdir(folder):
-            if f_name == fname or f_name.startswith(stem):
-                path = os.path.join(folder, f_name)
-                try:
-                    SFX[key] = pygame.mixer.Sound(path)
-                    print(f"[OK] Loaded {key}: {path}")
-                    found = True
-                    break
-                except Exception as e:
-                    print(f"[ERROR] Could not decode {path}: {e}")
-        if found:
-            break
-    if not found:
-        print(f"[MISSING] Could not find {fname}")
+    const video = document.getElementById("webcam");
+    const canvas = document.getElementById("fxCanvas");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
 
-DIA_DUR = SFX["diavolo"].get_length() if "diavolo" in SFX else 8.0
+    let holistic = null, facingMode = "user", stream = null, showHud = true;
+    let cinT = 0, wasUp = false, cinPlaying = false;
+    let pCh = 0, pXY = null, firT = 0, firXY = { x: 320, y: 240 };
+    let bfCh = 0, bfT = 0, bfXY = { x: 320, y: 240 }, bfPlaying = false;
+    let diaT = 0, diaBuf = [], diaStars = [];
+    const segCanvas = document.createElement("canvas");
+    const segCtx = segCanvas.getContext("2d");
 
+    const SFX = {
+      blackflash: new Audio(RAW_GH + "black-flash-gojo-satoru-jk.mp3"),
+      purple: new Audio(RAW_GH + "hollow-purple.mp3"),
+      cinema: new Audio(RAW_GH + "absolute-cinema-meme.mp3"),
+      diavolo: new Audio(RAW_GH + "diavolo-loop.mp3")
+    };
+    Object.values(SFX).forEach(a => { a.crossOrigin = "anonymous"; a.preload = "auto"; });
 
-def play_sfx(key):
-    pygame.mixer.stop()
-    if key in SFX:
-        SFX[key].play()
+    function playSfx(key) {
+      Object.values(SFX).forEach(a => { a.pause(); a.currentTime = 0; });
+      if (SFX[key]) SFX[key].play().catch(() => {});
+    }
+    function stopSfx(key) {
+      if (SFX[key]) { SFX[key].pause(); SFX[key].currentTime = 0; }
+    }
 
+    const MID = new Array(10,151,9,8,168,6,197,195,5,4,1,19,94,2,164,0,17,18,200,199,175,152);
+    const HAND_LINKS = new Array(
+      new Array(0,1),new Array(1,2),new Array(2,3),new Array(3,4),
+      new Array(0,5),new Array(5,6),new Array(6,7),new Array(7,8),
+      new Array(5,9),new Array(9,10),new Array(10,11),new Array(11,12),
+      new Array(9,13),new Array(13,14),new Array(14,15),new Array(15,16),
+      new Array(13,17),new Array(17,18),new Array(18,19),new Array(19,20),new Array(0,17)
+    );
+    const POSE_LINKS = new Array(
+      new Array(11,12),new Array(11,13),new Array(13,15),new Array(12,14),new Array(14,16),
+      new Array(11,23),new Array(12,24),new Array(23,24)
+    );
+    function mapX(nx, w) { return (facingMode === "user" ? 1 - nx : nx) * w; }
+    function ptXY(h, idx, w, height) {
+      const pt = h.at(idx);
+      return { x: mapX(pt.x, w), y: pt.y * height };
+    }
+    function pointing(h) {
+      return h.at(8).y < h.at(6).y && h.at(16).y > h.at(14).y && h.at(20).y > h.at(18).y;
+    }
+    function openPalm(h, noseY) {
+      if (!h || h.at(9).y < noseY + 0.05) return false;
+      const fingersOpen = h.at(8).y < h.at(6).y && h.at(12).y < h.at(10).y && h.at(16).y < h.at(14).y && h.at(20).y < h.at(18).y;
+      const palmW = Math.hypot(h.at(5).x - h.at(17).x, h.at(5).y - h.at(17).y) + 1e-6;
+      const thumbOpen = Math.hypot(h.at(4).x - h.at(17).x, h.at(4).y - h.at(17).y) > palmW * 1.25;
+      return fingersOpen && thumbOpen;
+    }
 
-def stop_sfx(key):
-    if key in SFX:
-        SFX[key].stop()
+    function animeBloom(c, r, coreCol, glowCol, flare) {
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      const g = ctx.createRadialGradient(c.x, c.y, 2, c.x, c.y, Math.max(12, r * 2.1));
+      g.addColorStop(0, coreCol);
+      g.addColorStop(0.35, glowCol);
+      g.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, Math.max(12, r * 2.1), 0, Math.PI * 2);
+      ctx.fill();
+      if (flare) {
+        const fg = ctx.createRadialGradient(c.x, c.y, 1, c.x, c.y, r * 4.5);
+        fg.addColorStop(0, coreCol);
+        fg.addColorStop(0.4, glowCol);
+        fg.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = fg;
+        ctx.beginPath();
+        ctx.ellipse(c.x, c.y, r * 4.5, Math.max(3, r * 0.14), 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
 
+    function speedLines(c, innerR, col, count, thick) {
+      const w = canvas.width, h = canvas.height;
+      const diag = Math.hypot(w, h);
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.lineWidth = thick;
+      for (let i = 0; i < count; i++) {
+        const ang = Math.random() * Math.PI * 2;
+        const r1 = innerR + Math.random() * 90;
+        ctx.beginPath();
+        ctx.moveTo(c.x + Math.cos(ang) * r1, c.y + Math.sin(ang) * r1);
+        ctx.lineTo(c.x + Math.cos(ang) * diag, c.y + Math.sin(ang) * diag);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
 
-opts = vision.HolisticLandmarkerOptions(
-    base_options=mp.tasks.BaseOptions(model_asset_path="holistic_landmarker.task"),
-    running_mode=vision.RunningMode.VIDEO,
-    output_segmentation_mask=True,
-)
-cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-if not cap.isOpened():
-    cap = cv2.VideoCapture(0)
-if not cap.isOpened():
-    raise RuntimeError("Webcam could not be opened.")
-for _ in range(10):
-    ok, _ = cap.read()
-    if ok:
-        break
-    time.sleep(0.05)
+    function forkLightning(c, length, outerCol, innerCol, bolts) {
+      ctx.save();
+      for (let b = 0; b < bolts; b++) {
+        let ang = Math.random() * Math.PI * 2;
+        let px = c.x, py = c.y;
+        const seg = length / 6.0;
+        for (let s = 1; s < 7; s++) {
+          ang += (Math.random() - 0.5) * 0.9;
+          const nx = px + Math.cos(ang) * seg;
+          const ny = py + Math.sin(ang) * seg;
+          ctx.strokeStyle = outerCol;
+          ctx.lineWidth = 4;
+          ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(nx, ny); ctx.stroke();
+          ctx.strokeStyle = innerCol;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(nx, ny); ctx.stroke();
+          if ((s === 2 || s === 4) && Math.random() < 0.65) {
+            const bAng = ang + (Math.random() < 0.5 ? -0.7 : 0.7);
+            ctx.strokeStyle = outerCol;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(nx, ny);
+            ctx.lineTo(nx + Math.cos(bAng) * seg * 1.4, ny + Math.sin(bAng) * seg * 1.4);
+            ctx.stroke();
+          }
+          px = nx; py = ny;
+        }
+      }
+      ctx.restore();
+    }
 
-du, ds = vision.drawing_utils, vision.drawing_styles
-MID = [10, 151, 9, 8, 168, 6, 197, 195, 5, 4, 1, 19, 94, 2, 164, 0, 17, 18, 200, 199, 175, 152]
+    function fxBlackFlash(el, c) {
+      const w = canvas.width, h = canvas.height;
+      const t = el / 0.85;
+      if (t < 0.20) {
+        const img = ctx.getImageData(0, 0, w, h);
+        const d = img.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const gray = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          const val = gray > 110 ? 0 : 255;
+          d[i] = d[i + 1] = d[i + 2] = val;
+        }
+        ctx.putImageData(img, 0, 0);
+        speedLines(c, 45, "#ff0000", 48, 2);
+      } else {
+        ctx.fillStyle = "rgba(35, 5, 10, 0.35)";
+        ctx.fillRect(0, 0, w, h);
+        speedLines(c, 60 + 180 * t, "#eb1923", 30, 1);
+      }
+      animeBloom(c, 35 + 45 * (1 - t), "#ffffff", "rgba(220, 15, 20, 0.9)", true);
+      forkLightning(c, 140 + 220 * t, "#f50f19", "#000000", 14);
+      const fontSize = Math.max(28, Math.floor(w / 14));
+      ctx.font = "900 " + fontSize + "px Impact, sans-serif";
+      const tw = ctx.measureText("BLACK FLASH").width;
+      const tx = Math.max(20, Math.min(w - tw - 20, c.x - tw / 2));
+      const ty = Math.max(60, c.y - 55);
+      ctx.fillStyle = "#000000"; ctx.fillText("BLACK FLASH", tx + 3, ty + 3);
+      ctx.fillStyle = "#ff2d2d"; ctx.fillText("BLACK FLASH", tx, ty);
+    }
 
-cin_t, was_up, cin_playing = 0.0, False, False
-p_ch, p_xy, fir_t, fir_xy = 0.0, None, 0.0, (320, 240)
-bf_ch, bf_t, bf_xy, bf_playing = 0.0, 0.0, (320, 240), False
-dia_t, dia_buf, dia_stars = 0.0, [], []
-show_hud = True
+    function fxCinema(el) {
+      const w = canvas.width, h = canvas.height;
+      const al = el < 0.4 ? el / 0.4 : (el > 2.4 ? Math.max(0, (3.2 - el) / 0.8) : 1.0);
+      ctx.save();
+      ctx.globalAlpha = al;
+      ctx.filter = "grayscale(100%) contrast(135%) brightness(90%)";
+      ctx.drawImage(canvas, 0, 0);
+      ctx.filter = "none";
+      const bh = Math.floor(h * 0.15);
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, w, bh);
+      ctx.fillRect(0, h - bh, w, bh);
+      const fonts = new Array("Impact", "Georgia", "Courier New", "Arial Black", "Times New Roman");
+      const fSize = Math.max(24, Math.floor(w / 18));
+      ctx.font = "bold " + fSize + "px " + fonts.at(Math.floor(el * 12) % fonts.length);
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const textY = h - bh / 2;
+      ctx.fillText("ABSOLUTE CINEMA", w / 2, textY);
+      const tw = ctx.measureText("ABSOLUTE CINEMA").width;
+      if (w / 2 - tw / 2 - 18 > 40) {
+        ctx.strokeStyle = "#dcdcdc";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(40, textY); ctx.lineTo(w / 2 - tw / 2 - 18, textY);
+        ctx.moveTo(w / 2 + tw / 2 + 18, textY); ctx.lineTo(w - 40, textY);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
 
+    function fxDiavoloLoop(el, liveSnap, maskCanvas) {
+      const w = canvas.width, h = canvas.height;
+      const cx = w / 2, horizonY = Math.floor(h * 0.62);
+      const sky = ctx.createLinearGradient(0, 0, 0, horizonY);
+      sky.addColorStop(0, "rgb(35, 8, 55)");
+      sky.addColorStop(1, "rgb(210, 30, 170)");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, w, horizonY);
+      ctx.fillStyle = "rgb(38, 6, 22)";
+      ctx.fillRect(0, horizonY, w, h - horizonY);
 
-def pointing(h):
-    return h[8].y < h[6].y and h[16].y > h[14].y and h[20].y > h[18].y
+      diaStars.forEach(s => {
+        const py = s.y * 0.60;
+        const px = (s.x + el * s.spd * 35) % w;
+        if (py < horizonY - 10) {
+          ctx.fillStyle = s.spd > 1.3 ? "rgb(180,220,255)" : "rgb(240,160,255)";
+          ctx.fillRect(px, py, s.spd > 1.5 ? 2 : 1, s.spd > 1.5 ? 2 : 1);
+        }
+      });
 
+      const sunR = Math.min(w, h) * 0.19;
+      const sunX = cx, sunY = horizonY - sunR * 0.25;
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, 0, w, horizonY); ctx.clip();
+      const sunG = ctx.createLinearGradient(0, sunY - sunR, 0, sunY + sunR);
+      sunG.addColorStop(0, "rgb(255, 220, 60)");
+      sunG.addColorStop(1, "rgb(255, 45, 110)");
+      ctx.fillStyle = sunG;
+      ctx.beginPath(); ctx.arc(sunX, sunY, sunR, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "rgb(180, 25, 145)";
+      for (let k = 0; k < 5; k++) {
+        const by = sunY + sunR * (0.08 + k * 0.17);
+        const bh = Math.max(2, sunR * (0.03 + k * 0.015));
+        ctx.fillRect(sunX - sunR, by, sunR * 2, bh);
+      }
+      ctx.restore();
 
-def open_palm(h, nose_y=0.0):
-    if not h:
-        return False
-    # Palm must be below nose level so raising hands for Absolute Cinema never triggers it
-    if h[9].y < nose_y + 0.05:
-        return False
-    fingers_open = all(h[tip].y < h[pip].y for tip, pip in [(8, 6), (12, 10), (16, 14), (20, 18)])
-    palm_w = math.hypot(h[5].x - h[17].x, h[5].y - h[17].y) + 1e-6
-    thumb_open = math.hypot(h[4].x - h[17].x, h[4].y - h[17].y) > palm_w * 1.25
-    return fingers_open and thumb_open
+      ctx.strokeStyle = "rgb(245, 90, 235)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(0, horizonY); ctx.lineTo(w, horizonY); ctx.stroke();
+      const scroll = (el * 1.4) % 1.0;
+      for (let i = 1; i < 9; i++) {
+        const t = Math.pow((i - 1 + scroll) / 8.0, 1.8);
+        const gy = horizonY + (h - horizonY) * t;
+        ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
+      }
+      for (let i = -10; i <= 10; i++) {
+        const sp = i / 10.0;
+        ctx.beginPath();
+        ctx.moveTo(cx + sp * (w * 0.28), horizonY);
+        ctx.lineTo(cx + sp * (w * 1.45), h);
+        ctx.stroke();
+      }
 
+      if (diaBuf.length >= 2) {
+        const configs = new Array(
+          { r: 0.00, sx: -160, a: 0.36 }, { r: 0.18, sx: 160, a: 0.42 },
+          { r: 0.36, sx: -105, a: 0.52 }, { r: 0.54, sx: 105, a: 0.60 },
+          { r: 0.72, sx: -52,  a: 0.72 }, { r: 0.88, sx: 52,  a: 0.82 }
+        );
+        configs.forEach(cfg => {
+          const idx = Math.min(diaBuf.length - 1, Math.floor(cfg.r * (diaBuf.length - 1)));
+          const item = diaBuf.at(idx);
+          if (item) {
+            ctx.save();
+            ctx.globalAlpha = cfg.a;
+            ctx.drawImage(item, cfg.sx, 0, w, h);
+            ctx.restore();
+          }
+        });
+      }
+      ctx.save();
+      ctx.globalAlpha = 0.88;
+      ctx.drawImage(maskCanvas || liveSnap, 0, 0, w, h);
+      ctx.restore();
+    }
+    function drawHud(states, progressInfo) {
+      const w = canvas.width, h = canvas.height;
+      ctx.save();
+      ctx.fillStyle = "rgba(15, 15, 20, 0.65)";
+      ctx.fillRect(10, 10, 275, 138);
+      ctx.strokeStyle = "rgb(120, 120, 140)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(10, 10, 275, 138);
 
-def pt_xy(h, idx, w, height):
-    pt = h[idx]
-    return int(pt.x * w), int(pt.y * height)
-def anime_bloom(f, c, r, core_bgr, glow_bgr, flare=False):
-    glow_layer = np.zeros_like(f)
-    cv2.circle(glow_layer, c, max(8, r), glow_bgr, -1)
-    cv2.circle(glow_layer, c, max(4, int(r * 0.45)), core_bgr, -1)
-    if flare:
-        cv2.ellipse(glow_layer, c, (int(r * 4.5), max(3, int(r * 0.14))), 0, 0, 360, glow_bgr, -1)
-        cv2.ellipse(glow_layer, c, (int(r * 2.8), max(2, int(r * 0.07))), 0, 0, 360, core_bgr, -1)
-    k = max(15, (int(r * 1.6) | 1))
-    return cv2.add(f, cv2.GaussianBlur(glow_layer, (k, k), 0))
+      ctx.font = "bold 13px monospace";
+      ctx.fillStyle = "rgb(180, 220, 255)";
+      ctx.fillText("GESTURE HUD [Toggle Below]", 20, 30);
 
+      const items = new Array(
+        { label: "2 Hands Up: Cinema", active: states.cinema, col: "#ffffff" },
+        { label: "2 Open Palms: Diavolo Loop", active: states.diavolo, col: "#ff3c3c" },
+        { label: "2 Hands Close: Black Flash", active: states.bf, col: "#ff3c3c" },
+        { label: "2 Index Point: Purple", active: states.purple, col: "#dc5af5" }
+      );
+      items.forEach((it, idx) => {
+        ctx.font = (it.active ? "bold " : "") + "12px monospace";
+        ctx.fillStyle = it.active ? it.col : "#bebec8";
+        ctx.fillText((it.active ? "> " : "  ") + it.label, 18, 55 + idx * 22);
+      });
 
-def speed_lines(f, c, inner_r, col=(255, 255, 255), count=36, thick=2):
-    h, w, _ = f.shape
-    diag = int(math.hypot(w, h))
-    for _ in range(count):
-        ang = random.uniform(0, 6.283)
-        r1 = random.randint(max(10, inner_r), max(20, inner_r + 90))
-        cv2.line(
-            f,
-            (int(c[0] + math.cos(ang) * r1), int(c[1] + math.sin(ang) * r1)),
-            (int(c[0] + math.cos(ang) * diag), int(c[1] + math.sin(ang) * diag)),
-            col,
-            thick,
-            cv2.LINE_AA,
-        )
+      if (progressInfo) {
+        ctx.fillStyle = "rgba(30, 30, 40, 0.85)";
+        ctx.fillRect(30, h - 22, w - 60, 12);
+        ctx.fillStyle = progressInfo.col;
+        ctx.fillRect(30, h - 22, (w - 60) * Math.max(0, Math.min(1, progressInfo.ratio)), 12);
+        ctx.font = "bold 13px monospace";
+        ctx.fillText(progressInfo.title, 30, h - 28);
+      }
+      ctx.restore();
+    }
 
+    async function init() {
+      try {
+        const pkg = await import(CDN_BASE + "/vision_bundle.mjs");
+        const vision = await pkg.FilesetResolver.forVisionTasks(CDN_BASE + "/wasm");
+        holistic = await pkg.HolisticLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: HOLISTIC_MODEL, delegate: "GPU" },
+          runningMode: "VIDEO",
+          outputSegmentationMasks: true
+        });
+        statusEl.textContent = "HOLISTIC ENGINE READY // TAP START CAMERA";
+      } catch (e) { statusEl.textContent = "MODEL ERROR: " + e.message; }
+    }
 
-def fork_lightning(f, c, length, outer_col, inner_col, bolts=10):
-    for _ in range(bolts):
-        ang, (px, py), seg = random.uniform(0, 6.283), c, length / 6.0
-        for s in range(1, 7):
-            ang += random.uniform(-0.45, 0.45)
-            nx, ny = int(px + math.cos(ang) * seg), int(py + math.sin(ang) * seg)
-            cv2.line(f, (px, py), (nx, ny), outer_col, 4, cv2.LINE_AA)
-            cv2.line(f, (px, py), (nx, ny), inner_col, 1, cv2.LINE_AA)
-            if s in (2, 4) and random.random() < 0.65:
-                b_ang = ang + random.choice([-0.7, 0.7])
-                cv2.line(
-                    f,
-                    (nx, ny),
-                    (int(nx + math.cos(b_ang) * seg * 1.4), int(ny + math.sin(b_ang) * seg * 1.4)),
-                    outer_col,
-                    2,
-                    cv2.LINE_AA,
-                )
-            px, py = nx, ny
+    async function startCamera() {
+      Object.values(SFX).forEach(a => { a.play().then(() => { a.pause(); a.currentTime = 0; }).catch(() => {}); });
+      if (stream) stream.getTracks().forEach(t => t.stop());
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode }, audio: false });
+        video.srcObject = stream;
+        video.onloadeddata = () => {
+          statusEl.textContent = "● HOLISTIC TRACKER ONLINE";
+          requestAnimationFrame(loop);
+        };
+      } catch (e) { statusEl.textContent = "CAMERA BLOCKED"; }
+    }
 
+    function loop() {
+      if (video.readyState >= 2) {
+        const w = video.videoWidth, h = video.videoHeight;
+        canvas.width = w; canvas.height = h;
+        const minDim = Math.min(w, h);
+        const now = performance.now() / 1000.0;
+        let progressInfo = null;
 
-def fx_black_flash(f, el, c):
-    h, w, _ = f.shape
-    t = el / 0.85
-    if t < 0.20:
-        _, bw = cv2.threshold(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), 110, 255, cv2.THRESH_BINARY_INV)
-        f = cv2.cvtColor(bw, cv2.COLOR_GRAY2BGR)
-        speed_lines(f, c, 45, col=(0, 0, 255), count=48, thick=2)
-    else:
-        f = cv2.addWeighted(
-            cv2.convertScaleAbs(f, alpha=0.65, beta=-20),
-            0.8,
-            np.full_like(f, (10, 5, 45)),
-            0.2 * (1.0 - t),
-            0,
-        )
-        speed_lines(f, c, int(60 + 180 * t), col=(35, 25, 235), count=30, thick=1)
-    f = anime_bloom(f, c, int(35 + 45 * (1.0 - t)), (255, 255, 255), (20, 15, 220), flare=True)
-    fork_lightning(f, c, int(140 + 220 * t), outer_col=(25, 15, 245), inner_col=(0, 0, 0), bolts=14)
-    sk = int(22 * (1.0 - t))
-    if sk > 0:
-        f = cv2.warpAffine(
-            f,
-            np.float32([[1, 0, random.randint(-sk, sk)], [0, 1, random.randint(-sk, sk)]]),
-            (w, h),
-        )
-    fn, sc = cv2.FONT_HERSHEY_TRIPLEX, max(0.95, w / 520.0)
-    tw = cv2.getTextSize("BLACK FLASH", fn, sc, 3)[0][0]
-    tx, ty = max(20, min(w - tw - 20, c[0] - tw // 2)), max(60, c[1] - 55)
-    cv2.putText(f, "BLACK FLASH", (tx + 3, ty + 3), fn, sc, (0, 0, 0), 5, cv2.LINE_AA)
-    cv2.putText(f, "BLACK FLASH", (tx, ty), fn, sc, (45, 45, 255), 2, cv2.LINE_AA)
-    return f
+        ctx.save();
+        if (facingMode === "user") { ctx.translate(w, 0); ctx.scale(-1, 1); }
+        ctx.drawImage(video, 0, 0, w, h);
+        ctx.restore();
 
+        const rawSnap = document.createElement("canvas");
+        rawSnap.width = w; rawSnap.height = h;
+        rawSnap.getContext("2d").drawImage(canvas, 0, 0);
 
-WIN_FONTS = [
-    f
-    for f in [
-        r"C:\Windows\Fonts\ariblk.ttf",
-        r"C:\Windows\Fonts\GOTHIC.TTF",
-        r"C:\Windows\Fonts\impact.ttf",
-        r"C:\Windows\Fonts\georgia.ttf",
-        r"C:\Windows\Fonts\courbd.ttf",
-        r"C:\Windows\Fonts\comicbd.ttf",
-        r"C:\Windows\Fonts\timesbd.ttf",
-        r"C:\Windows\Fonts\trebucbd.ttf",
-        r"C:\Windows\Fonts\verdanab.ttf",
-        r"C:\Windows\Fonts\palab.ttf",
-        r"C:\Windows\Fonts\lucon.ttf",
-        r"C:\Windows\Fonts\tahomabd.ttf",
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\constanb.ttf",
-        r"C:\Windows\Fonts\corbelb.ttf",
-        r"C:\Windows\Fonts\consolab.ttf",
-    ]
-    if os.path.exists(f)
-]
+        if (holistic) {
+          const out = holistic.detectForVideo(video, performance.now());
 
-
-def fx_cinema(f, el):
-    h, w, _ = f.shape
-    al = el / 0.4 if el < 0.4 else (max(0.0, (3.2 - el) / 0.8) if el > 2.4 else 1.0)
-    ly = cv2.cvtColor(
-        cv2.convertScaleAbs(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), alpha=1.25, beta=-15),
-        cv2.COLOR_GRAY2BGR,
-    )
-    bh = int(h * 0.15)
-    cv2.rectangle(ly, (0, 0), (w, bh), (0, 0, 0), -1)
-    cv2.rectangle(ly, (0, h - bh), (w, h), (0, 0, 0), -1)
-    t, font_size = "ABSOLUTE CINEMA", max(26, int(w / 18))
-    pil_img = Image.fromarray(cv2.cvtColor(ly, cv2.COLOR_BGR2RGB))
-    draw = ImageDraw.Draw(pil_img)
-    font = ImageFont.truetype(WIN_FONTS[int(el * 12) % len(WIN_FONTS)], font_size) if WIN_FONTS else ImageFont.load_default()
-    bbox = draw.textbbox((0, 0), t, font=font)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    tx, ty = (w - tw) // 2, h - bh + (bh - th) // 2 - bbox[1]
-    draw.text((tx, ty), t, font=font, fill=(255, 255, 255))
-    ly = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
-    line_y = h - bh // 2
-    if tx - 18 > 40:
-        cv2.line(ly, (40, line_y), (tx - 18, line_y), (220, 220, 220), 2)
-        cv2.line(ly, (tx + tw + 18, line_y), (w - 40, line_y), (220, 220, 220), 2)
-    return cv2.addWeighted(ly, al, f, 1.0 - al, 0)
-
-
-def fx_diavolo_loop(live_f, el, buf, stars, live_mask=None):
-    h, w, _ = live_f.shape
-    cx, cy = w // 2, h // 2
-    horizon_y = int(h * 0.62)
-
-    # 1. Deep 80s Synthwave Sky & Horizon Background
-    bg = np.zeros_like(live_f)
-    y_idx = np.arange(h, dtype=np.float32)[:, None]
-    sky_mask = y_idx < horizon_y
-    t_sky = np.clip(y_idx / max(1, horizon_y), 0.0, 1.0)
-    b_ch = np.where(sky_mask, 55 + 115 * (t_sky ** 1.4), 22)
-    g_ch = np.where(sky_mask, 8 + 22 * (t_sky ** 2.0), 6)
-    r_ch = np.where(sky_mask, 35 + 175 * (t_sky ** 1.3), 38)
-    bg[:, :, 0] = np.clip(b_ch, 0, 255).astype(np.uint8)
-    bg[:, :, 1] = np.clip(g_ch, 0, 255).astype(np.uint8)
-    bg[:, :, 2] = np.clip(r_ch, 0, 255).astype(np.uint8)
-
-    # Drifting Synthwave Starfield
-    for sx, sy, spd in stars:
-        py = int(sy * 0.60)
-        px = int((sx + el * spd * 35) % w)
-        if 0 <= px < w and 0 <= py < horizon_y - 10:
-            col = (255, 220, 180) if spd > 1.3 else (255, 160, 240)
-            cv2.circle(bg, (px, py), 2 if spd > 1.5 else 1, col, -1)
-
-    # Retro Outrun Sun with horizontal slice bars
-    sun_r = int(min(w, h) * 0.19)
-    sun_c = (cx, horizon_y - int(sun_r * 0.25))
-    sun_layer = np.zeros_like(bg)
-    cv2.circle(sun_layer, sun_c, sun_r, (90, 60, 255), -1)
-    cv2.circle(sun_layer, (sun_c[0], sun_c[1] - int(sun_r * 0.15)), int(sun_r * 0.78), (60, 165, 255), -1)
-    for k in range(5):
-        bar_y = sun_c[1] + int(sun_r * (0.08 + k * 0.17))
-        bar_h = max(2, int(sun_r * (0.03 + k * 0.015)))
-        cv2.rectangle(sun_layer, (sun_c[0] - sun_r, bar_y), (sun_c[0] + sun_r, bar_y + bar_h), (0, 0, 0), -1)
-    sun_layer[horizon_y:, :] = 0
-    bg = cv2.add(bg, sun_layer)
-
-    # Clean, flat Synthwave Floor Grid
-    grid_col = (235, 90, 245)
-    cv2.line(bg, (0, horizon_y), (w, horizon_y), (255, 170, 255), 2, cv2.LINE_AA)
-    scroll = (el * 1.4) % 1.0
-    for i in range(1, 9):
-        t = ((i - 1 + scroll) / 8.0) ** 1.8
-        gy = int(horizon_y + (h - horizon_y) * t)
-        if horizon_y < gy < h:
-            cv2.line(bg, (0, gy), (w, gy), grid_col, 1, cv2.LINE_AA)
-    for i in range(-10, 11):
-        spread = i / 10.0
-        x_top = int(cx + spread * (w * 0.28))
-        x_bot = int(cx + spread * (w * 1.45))
-        cv2.line(bg, (x_top, horizon_y), (x_bot, h), grid_col, 1, cv2.LINE_AA)
-
-    def grade_person(img, tint_bgr=(1.10, 0.94, 1.14)):
-        graded = cv2.convertScaleAbs(img, alpha=1.08, beta=6)
-        b, g, r = cv2.split(graded)
-        return cv2.merge([
-            np.clip(b * tint_bgr[0], 0, 255).astype(np.uint8),
-            np.clip(g * tint_bgr[1], 0, 255).astype(np.uint8),
-            np.clip(r * tint_bgr[2], 0, 255).astype(np.uint8),
-        ])
-
-    canvas = bg.copy()
-
-    # 2. Layer 6 Staggered Full-Color Past Clones fanning out behind your live body
-    n_buf = len(buf)
-    if n_buf >= 2:
-        clone_configs = [
-            (0.00, -180, 0.36, (1.42, 0.92, 0.85)),  # Far left (oldest frame)
-            (0.18,  180, 0.42, (0.95, 0.88, 1.42)),  # Far right
-            (0.36, -120, 0.52, (1.32, 1.05, 0.90)),  # Mid-far left
-            (0.54,  120, 0.60, (1.12, 0.88, 1.35)),  # Mid-far right
-            (0.72,  -60, 0.72, (1.22, 1.02, 1.05)),  # Near left
-            (0.88,   60, 0.82, (1.15, 0.95, 1.25)),  # Near right (most recent past frame)
-        ]
-        for buf_ratio, shift_x, opacity, tint in clone_configs:
-            idx = min(n_buf - 1, int(buf_ratio * (n_buf - 1)))
-            past_f, past_m = buf[idx]
-            if past_m is not None:
-                m_shift = np.roll(past_m, shift_x, axis=1)
-                if shift_x < 0:
-                    m_shift[:, shift_x:] = 0.0
-                elif shift_x > 0:
-                    m_shift[:, :shift_x] = 0.0
-                f_shift = np.roll(grade_person(past_f, tint), shift_x, axis=1)
-                alpha = (m_shift * opacity)[..., None]
-                canvas = (f_shift * alpha + canvas * (1.0 - alpha)).astype(np.uint8)
-
-    # 3. Composite YOUR Live Full-Color Body cleanly in front
-    live_graded = grade_person(live_f)
-    if live_mask is not None:
-        alpha_live = live_mask[..., None]
-        out = (live_graded * alpha_live + canvas * (1.0 - alpha_live)).astype(np.uint8)
-    else:
-        out = cv2.addWeighted(live_graded, 0.78, canvas, 0.45, 0)
-
-    return out
-
-
-def draw_hud(f, states, progress_info):
-    h, w, _ = f.shape
-    overlay = f.copy()
-    cv2.rectangle(overlay, (10, 10), (275, 145), (15, 15, 20), -1)
-    f = cv2.addWeighted(overlay, 0.55, f, 0.45, 0)
-    cv2.rectangle(f, (10, 10), (275, 145), (120, 120, 140), 1)
-    items = [
-        ("2 Hands Up: Cinema", states["cinema"], (255, 255, 255)),
-        ("2 Open Palms: Diavolo Loop", states["diavolo"], (60, 60, 245)),
-        ("2 Hands Close: Black Flash", states["bf"], (60, 60, 255)),
-        ("2 Index Point: Purple", states["purple"], (245, 90, 220)),
-    ]
-    cv2.putText(f, "GESTURE HUD [H: Hide]", (20, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 220, 255), 1, cv2.LINE_AA)
-    for idx, (label, is_active, active_col) in enumerate(items):
-        cv2.putText(
-            f,
-            ("> " if is_active else "  ") + label,
-            (18, 55 + idx * 22),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.44,
-            active_col if is_active else (190, 190, 200),
-            2 if is_active else 1,
-            cv2.LINE_AA,
-        )
-    if progress_info:
-        title, ratio, bar_col = progress_info
-        cv2.rectangle(f, (30, h - 22), (w - 30, h - 10), (30, 30, 40), -1)
-        cv2.rectangle(f, (30, h - 22), (30 + int((w - 60) * max(0.0, min(1.0, ratio))), h - 10), bar_col, -1)
-        cv2.putText(f, title, (30, h - 28), cv2.FONT_HERSHEY_SIMPLEX, 0.48, bar_col, 1, cv2.LINE_AA)
-    return f
-
-
-with vision.HolisticLandmarker.create_from_options(opts) as det:
-    while True:
-        ok, f = cap.read()
-        if not ok:
-            break
-        f = cv2.flip(f, 1)
-        raw_f = f.copy()
-        h, w, _ = f.shape
-        min_dim = min(w, h)
-        now = time.monotonic()
-        progress_info = None
-        out = det.detect_for_video(
-            mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(f, cv2.COLOR_BGR2RGB)),
-            int(now * 1000),
-        )
-
-        # Extract smooth segmentation mask for crisp full-body cutouts
-        seg_mask = None
-        if out.segmentation_mask is not None:
-            raw_m = out.segmentation_mask.numpy_view()
-            if raw_m.shape[:2] != (h, w):
-                raw_m = cv2.resize(raw_m, (w, h))
-            seg_mask = cv2.GaussianBlur((raw_m > 0.45).astype(np.float32), (9, 9), 0)
-
-        if out.face_landmarks:
-            for i in range(len(MID) - 1):
-                p1, p2 = out.face_landmarks[MID[i]], out.face_landmarks[MID[i + 1]]
-                cv2.line(f, (int(p1.x * w), int(p1.y * h)), (int(p2.x * w), int(p2.y * h)), (0, 255, 0), 2)
-
-        up = False
-        if out.pose_landmarks:
-            du.draw_landmarks(
-                f,
-                out.pose_landmarks,
-                vision.PoseLandmarksConnections.POSE_LANDMARKS,
-                ds.get_default_pose_landmarks_style(),
-            )
-            up = out.pose_landmarks[15].y < out.pose_landmarks[0].y and out.pose_landmarks[16].y < out.pose_landmarks[0].y
-        if up and not was_up and now - cin_t > 4.2:
-            cin_t, cin_playing = now, True
-            play_sfx("cinema")
-        was_up = up
-
-        cin_on, bf_on, fir_on, dia_on = (
-            (cin_t > 0 and now - cin_t < 3.2),
-            (bf_t > 0 and now - bf_t < 0.85),
-            (fir_t > 0 and now - fir_t < 1.3),
-            (dia_t > 0 and now - dia_t < 15.0),
-        )
-        if not cin_on and cin_playing:
-            stop_sfx("cinema")
-            cin_playing = False
-
-        ha, hb = out.left_hand_landmarks, out.right_hand_landmarks
-        for hd in (ha, hb):
-            if hd:
-                du.draw_landmarks(
-                    f,
-                    hd,
-                    vision.HandLandmarksConnections.HAND_CONNECTIONS,
-                    ds.get_default_hand_landmarks_style(),
-                    ds.get_default_hand_connections_style(),
-                )
-
-        # Diavolo Infinite Death Loop trigger (Both palms open below nose level)
-        nose_y = out.pose_landmarks[0].y if out.pose_landmarks else 0.35
-        if not (up or cin_on or bf_on or fir_on or dia_on) and (now - dia_t > DIA_DUR + 1.0):
-            if open_palm(ha, nose_y) and open_palm(hb, nose_y):
-                dia_t, dia_on = now, True
-                dia_buf = [(raw_f.copy(), seg_mask)]
-                dia_stars = [(random.randint(0, w - 1), random.randint(0, h - 1), random.uniform(0.6, 2.0)) for _ in range(95)]
-                play_sfx("diavolo")
-
-        if dia_on:
-            dia_buf.append((raw_f.copy(), seg_mask))
-            if len(dia_buf) > 30:
-                dia_buf.pop(0)
-
-        covering = False
-        close_thresh = min_dim * 0.23
-        if ha and hb and not (up or cin_on or bf_on or dia_on):
-            ax, ay, bx, by = *pt_xy(ha, 9, w, h), *pt_xy(hb, 9, w, h)
-            if math.hypot(bx - ax, by - ay) < close_thresh and not (pointing(ha) and pointing(hb)):
-                covering = True
-                if not bf_playing:
-                    play_sfx("blackflash")
-                    bf_playing = True
-                bf_ch, bf_xy = min(1.0, bf_ch + 0.07), ((ax + bx) // 2, (ay + by) // 2)
-                progress_info = ("CURSED ENERGY", bf_ch, (60, 60, 255))
-                f = anime_bloom(f, bf_xy, int(18 + 22 * bf_ch), (255, 200, 200), (20, 15, 210))
-                fork_lightning(f, bf_xy, int(55 + 75 * bf_ch), outer_col=(25, 15, 240), inner_col=(0, 0, 0), bolts=7)
-                cv2.putText(
-                    f,
-                    "READY! PUNCH!" if bf_ch >= 0.7 else f"CURSED ENERGY {int(bf_ch * 100)}%",
-                    (bf_xy[0] - 95, bf_xy[1] + 75),
-                    cv2.FONT_HERSHEY_DUPLEX,
-                    0.58,
-                    (60, 60, 255),
-                    2,
-                    cv2.LINE_AA,
-                )
-        if not covering:
-            if bf_ch >= 0.7 and not bf_on:
-                sh = ha or hb
-                bf_xy = pt_xy(sh, 9, w, h) if sh else bf_xy
-                bf_t = now
-                bf_playing = False
-            elif bf_playing and not bf_on:
-                stop_sfx("blackflash")
-                bf_playing = False
-            bf_ch = max(0.0, bf_ch - 0.12)
-
-        if up or cin_on or covering or bf_on or dia_on:
-            p_ch = 0.0
-        elif not fir_on:
-            pa = ha if (ha and pointing(ha)) else None
-            pb = hb if (hb and pointing(hb)) else None
-            if pa and pb:
-                x1, y1 = pt_xy(pa, 8, w, h)
-                x2, y2 = pt_xy(pb, 8, w, h)
-                if math.hypot(x2 - x1, y2 - y1) < close_thresh:
-                    p_ch, p_xy = min(1.0, p_ch + 0.07), ((x1 + x2) // 2, (y1 + y2) // 2)
-                    progress_info = ("HOLLOW PURPLE", p_ch, (245, 90, 220))
-                    r = int(26 + 34 * p_ch)
-                    f = cv2.convertScaleAbs(f, alpha=0.82, beta=-10)
-                    f = anime_bloom(f, p_xy, r, (255, 255, 255), (235, 30, 185), flare=True)
-                    fork_lightning(f, p_xy, int(r * 2.6), outer_col=(240, 40, 200), inner_col=(255, 240, 255), bolts=10)
-                    cv2.putText(
-                        f,
-                        "DROP 1 HAND TO FIRE!" if p_ch >= 0.7 else f"HOLLOW PURPLE {int(p_ch * 100)}%",
-                        (p_xy[0] - 125, p_xy[1] - r - 25),
-                        cv2.FONT_HERSHEY_DUPLEX,
-                        0.58,
-                        (255, 210, 255),
-                        2,
-                        cv2.LINE_AA,
-                    )
-                elif p_ch >= 0.7 and p_xy:
-                    fir_t, fir_xy, p_ch = now, p_xy, 0.0
-                    play_sfx("purple")
-                else:
-                    p_ch = max(0.0, p_ch - 0.1)
-                    lp, rp = ((x1, y1), (x2, y2)) if x1 < x2 else ((x2, y2), (x1, y1))
-                    f = anime_bloom(f, lp, 18, (255, 255, 255), (255, 110, 0))
-                    f = anime_bloom(f, rp, 18, (255, 255, 255), (20, 20, 255))
-            elif p_ch >= 0.7 and p_xy:
-                sh = pa or pb or ha or hb
-                fir_xy, fir_t, p_ch = (pt_xy(sh, 8, w, h) if sh else p_xy), now, 0.0
-                play_sfx("purple")
-            else:
-                p_ch = max(0.0, p_ch - 0.1)
-                sh = pa or pb
-                if sh:
-                    px, py = pt_xy(sh, 8, w, h)
-                    f = anime_bloom(
-                        f,
-                        (px, py),
-                        18,
-                        (255, 255, 255),
-                        (255, 110, 0) if px < w // 2 else (20, 20, 255),
-                    )
-
-        if fir_on:
-            t = (now - fir_t) / 1.3
-            ah = ha or hb
-            ox, oy = pt_xy(ah, 8, w, h) if ah else fir_xy
-            bx, by = int(ox + (w // 2 - ox) * (t ** 1.3)), int(oy + (h // 2 - oy) * (t ** 1.3))
-            br = int(45 + max(w, h) * 0.45 * (t ** 1.9))
-            f = cv2.convertScaleAbs(f, alpha=0.65, beta=-15)
-            speed_lines(f, (bx, by), int(br * 0.8), col=(255, 170, 255), count=42, thick=2)
-            f = anime_bloom(f, (bx, by), br, (255, 255, 255), (240, 35, 195), flare=True)
-            fork_lightning(f, (bx, by), int(br * 2.2), outer_col=(245, 50, 210), inner_col=(255, 255, 255), bolts=14)
-            sk = int(18 * (1.0 - t))
-            if sk > 0:
-                f = cv2.warpAffine(
-                    f,
-                    np.float32([[1, 0, random.randint(-sk, sk)], [0, 1, random.randint(-sk, sk)]]),
-                    (w, h),
-                )
-
-        if dia_on:
-            f = fx_diavolo_loop(f, now - dia_t, dia_buf, dia_stars, seg_mask)
-        if bf_on:
-            bh = ha or hb
-            f = fx_black_flash(f, now - bf_t, pt_xy(bh, 9, w, h) if bh else bf_xy)
-        if cin_on:
-            f = fx_cinema(f, now - cin_t)
-
-        if show_hud:
-            states = {
-                "cinema": cin_on,
-                "diavolo": dia_on,
-                "bf": bf_on or covering,
-                "purple": fir_on or p_ch > 0,
+          // Build cutout for Diavolo Loop if segmentation mask is available
+          let cutoutCanvas = null;
+          if (out.segmentationMasks && out.segmentationMasks.length > 0) {
+            const mask = out.segmentationMasks.at(0).getAsFloat32Array();
+            const mw = out.segmentationMasks.at(0).width, mh = out.segmentationMasks.at(0).height;
+            segCanvas.width = mw; segCanvas.height = mh;
+            const mImg = segCtx.createImageData(mw, mh);
+            for (let i = 0; i < mask.length; i++) {
+              mImg.data[i * 4 + 3] = mask[i] > 0.45 ? 255 : 0;
             }
-            f = draw_hud(f, states, progress_info)
+            segCtx.putImageData(mImg, 0, 0);
+            cutoutCanvas = document.createElement("canvas");
+            cutoutCanvas.width = w; cutoutCanvas.height = h;
+            const cCtx = cutoutCanvas.getContext("2d");
+            if (facingMode === "user") { cCtx.translate(w, 0); cCtx.scale(-1, 1); }
+            cCtx.drawImage(segCanvas, 0, 0, w, h);
+            cCtx.globalCompositeOperation = "source-in";
+            cCtx.setTransform(1, 0, 0, 1, 0, 0);
+            cCtx.drawImage(rawSnap, 0, 0);
+          }
 
-        cv2.imshow(WIN_NAME, f)
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("q"):
-            break
-        elif key == ord("h"):
-            show_hud = not show_hud
+          // 1. Green Face Centerline (exact MID landmarks from Cam2.py)
+          if (out.faceLandmarks && out.faceLandmarks.length > 0) {
+            const flm = out.faceLandmarks.at(0);
+            ctx.strokeStyle = "#00ff00";
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            for (let i = 0; i < MID.length - 1; i++) {
+              const p1 = flm.at(MID.at(i)), p2 = flm.at(MID.at(i + 1));
+              if (i === 0) ctx.moveTo(mapX(p1.x, w), p1.y * h);
+              ctx.lineTo(mapX(p2.x, w), p2.y * h);
+            }
+            ctx.stroke();
+          }
 
-pygame.mixer.stop()
-cap.release()
-cv2.destroyAllWindows()
+          // 2. Pose Skeleton + Two Hands Up (Absolute Cinema)
+          let up = false, noseY = 0.35;
+          if (out.poseLandmarks && out.poseLandmarks.length > 0) {
+            const plm = out.poseLandmarks.at(0);
+            noseY = plm.at(0).y;
+            ctx.strokeStyle = "rgba(0, 240, 255, 0.65)";
+            ctx.lineWidth = 2;
+            POSE_LINKS.forEach(pair => {
+              const a = plm.at(pair.at(0)), b = plm.at(pair.at(1));
+              ctx.beginPath(); ctx.moveTo(mapX(a.x, w), a.y * h); ctx.lineTo(mapX(b.x, w), b.y * h); ctx.stroke();
+            });
+            up = plm.at(15).y < plm.at(0).y && plm.at(16).y < plm.at(0).y;
+          }
+          if (up && !wasUp && now - cinT > 4.2) {
+            cinT = now; cinPlaying = true; playSfx("cinema");
+          }
+          wasUp = up;
 
+          const cinOn = cinT > 0 && now - cinT < 3.2;
+          const bfOn = bfT > 0 && now - bfT < 0.85;
+          const firOn = firT > 0 && now - firT < 1.3;
+          const diaOn = diaT > 0 && now - diaT < 8.5;
+
+          if (!cinOn && cinPlaying) { stopSfx("cinema"); cinPlaying = false; }
+
+          // 3. Draw Both Hands Gridlines
+          const ha = out.leftHandLandmarks && out.leftHandLandmarks.length > 0 ? out.leftHandLandmarks.at(0) : null;
+          const hb = out.rightHandLandmarks && out.rightHandLandmarks.length > 0 ? out.rightHandLandmarks.at(0) : null;
+          new Array(ha, hb).forEach((hd, idx) => {
+            if (!hd) return;
+            ctx.strokeStyle = idx === 0 ? "#00f0ff" : "#ff2a85";
+            ctx.lineWidth = 2;
+            HAND_LINKS.forEach(p => {
+              const a = hd.at(p.at(0)), b = hd.at(p.at(1));
+              ctx.beginPath(); ctx.moveTo(mapX(a.x, w), a.y * h); ctx.lineTo(mapX(b.x, w), b.y * h); ctx.stroke();
+            });
+            hd.forEach(pt => {
+              ctx.fillStyle = "#ffffff";
+              ctx.beginPath(); ctx.arc(mapX(pt.x, w), pt.y * h, 3, 0, Math.PI * 2); ctx.fill();
+            });
+          });
+
+          // 4. Diavolo Loop (Both Open Palms below nose)
+          if (!(up || cinOn || bfOn || firOn || diaOn) && (now - diaT > 9.5)) {
+            if (openPalm(ha, noseY) && openPalm(hb, noseY)) {
+              diaT = now;
+              diaBuf = new Array(cutoutCanvas || rawSnap);
+              diaStars = Array.from({ length: 95 }, () => ({
+                x: Math.random() * w, y: Math.random() * h, spd: 0.6 + Math.random() * 1.4
+              }));
+              playSfx("diavolo");
+            }
+          }
+          if (diaOn) {
+            diaBuf.push(cutoutCanvas || rawSnap);
+            if (diaBuf.length > 30) diaBuf.shift();
+          }
+
+          // 5. Black Flash Charge & Trigger (2 Hands Close, Not Pointing)
+          let covering = false;
+          const closeThresh = minDim * 0.23;
+          if (ha && hb && !(up || cinOn || bfOn || diaOn)) {
+            const pA = ptXY(ha, 9, w, h), pB = ptXY(hb, 9, w, h);
+            if (Math.hypot(pB.x - pA.x, pB.y - pA.y) < closeThresh && !(pointing(ha) && pointing(hb))) {
+              covering = true;
+              if (!bfPlaying) { playSfx("blackflash"); bfPlaying = true; }
+              bfCh = Math.min(1.0, bfCh + 0.07);
+              bfXY = { x: (pA.x + pB.x) / 2, y: (pA.y + pB.y) / 2 };
+              progressInfo = { title: "CURSED ENERGY", ratio: bfCh, col: "#ff3c3c" };
+              animeBloom(bfXY, 18 + 22 * bfCh, "#ffc8c8", "rgba(210,15,20,0.85)", false);
+              forkLightning(bfXY, 55 + 75 * bfCh, "#f00f19", "#000000", 7);
+                ctx.font = "bold 18px sans-serif";
+                ctx.fillStyle = "#ffd2ff";
+                ctx.fillText(pCh >= 0.7 ? "DROP 1 HAND TO FIRE!" : "HOLLOW PURPLE " + Math.floor(pCh * 100) + "%", pXY.x - 115, pXY.y - r - 25);
+              } else if (pCh >= 0.7 && pXY) {
+                firT = now;
+                firXY = pXY;
+                pCh = 0;
+                playSfx("purple");
+              } else {
+                pCh = Math.max(0, pCh - 0.1);
+                const lp = p1.x < p2.x ? p1 : p2;
+                const rp = p1.x < p2.x ? p2 : p1;
+                animeBloom(lp, 18, "#ffffff", "rgba(0, 110, 255, 0.9)", false);
+                animeBloom(rp, 18, "#ffffff", "rgba(255, 20, 20, 0.9)", false);
+              }
+            } else if (pCh >= 0.7 && pXY) {
+              const sh = pa || pb || ha || hb;
+              firXY = sh ? ptXY(sh, 8, w, h) : pXY;
+              firT = now;
+              pCh = 0;
+              playSfx("purple");
+            } else {
+              pCh = Math.max(0, pCh - 0.1);
+              const sh = pa || pb;
+              if (sh) {
+                const pt = ptXY(sh, 8, w, h);
+                animeBloom(pt, 18, "#ffffff", pt.x < w / 2 ? "rgba(0, 110, 255, 0.9)" : "rgba(255, 20, 20, 0.9)", false);
+              }
+            }
+          }
+
+          if (firOn) {
+            const t = (now - firT) / 1.3;
+            const ah = ha || hb;
+            const orig = ah ? ptXY(ah, 8, w, h) : firXY;
+            const bPos = {
+              x: orig.x + (w / 2 - orig.x) * Math.pow(t, 1.3),
+              y: orig.y + (h / 2 - orig.y) * Math.pow(t, 1.3)
+            };
+            const br = 45 + Math.max(w, h) * 0.45 * Math.pow(t, 1.9);
+            speedLines(bPos, br * 0.8, "#ffaaff", 42, 2);
+            animeBloom(bPos, br, "#ffffff", "rgba(195, 35, 240, 0.95)", true);
+            forkLightning(bPos, br * 2.2, "#d232f5", "#ffffff", 14);
+          }
+
+          if (diaOn) fxDiavoloLoop(now - diaT, rawSnap, cutoutCanvas);
+          if (bfOn) {
+            const bh = ha || hb;
+            fxBlackFlash(now - bfT, bh ? ptXY(bh, 9, w, h) : bfXY);
+          }
+          if (cinOn) fxCinema(now - cinT);
+
+          if (showHud) {
+            drawHud({ cinema: cinOn, diavolo: diaOn, bf: bfOn || covering, purple: firOn || pCh > 0 }, progressInfo);
+          }
+        }
+      }
+      requestAnimationFrame(loop);
+    }
+
+    document.getElementById("startBtn").addEventListener("click", startCamera);
+    document.getElementById("flipBtn").addEventListener("click", () => {
+      facingMode = facingMode === "user" ? "environment" : "user";
+      startCamera();
+    });
+    document.getElementById("hudBtn").addEventListener("click", () => { showHud = !showHud; });
+
+    init();
+  </script>
+</body>
+</html>
